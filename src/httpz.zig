@@ -2429,3 +2429,98 @@ const TestMiddleware = struct {
         return executor.next();
     }
 };
+
+// Regresiones del barrido por tiempo (upstream c8174a9 y 379fd21, traídos a la rama zig-0.15).
+const TimeoutSweepHandler = struct {
+    fn echo(req: *Request, res: *Response) !void {
+        res.status = 200;
+        res.body = req.body() orelse "";
+    }
+};
+
+fn expectServerCloses(stream: std.net.Stream) !void {
+    const timeout = std.mem.toBytes(posix.timeval{ .sec = 10, .usec = 0 });
+    try posix.setsockopt(stream.handle, posix.SOL.SOCKET, posix.SO.RCVTIMEO, &timeout);
+    var byte: [1]u8 = undefined;
+    // 0 = el servidor cerró la conexión. Con el fallo, la lectura vence (WouldBlock).
+    try t.expectEqual(0, try posix.read(stream.handle, &byte));
+}
+
+test "httpz: timeout sweep closes every expired connection, not only the first" {
+    if (comptime blockingMode()) return error.SkipZigTest;
+    var server = try Server(void).init(t.allocator, .{
+        .address = .localhost(6996),
+        .timeout = .{ .request = 4, .keepalive = 4 },
+    }, {});
+    var router = try server.router(.{});
+    router.post("/echo", TimeoutSweepHandler.echo, .{});
+    const thrd = try server.listenInNewThread();
+    defer {
+        server.stop();
+        thrd.join();
+        server.deinit();
+    }
+
+    // Tres conexiones abiertas con un segundo y medio de diferencia y un plazo de 4 s, sin mandar
+    // nada: están juntas en la lista y vencen en barridos distintos, así que cada barrido cierra una y
+    // deja vivas las que vienen detrás.
+    var streams: [3]std.net.Stream = undefined;
+    for (&streams, 0..) |*s, i| {
+        if (i > 0) std.Thread.sleep(1_500 * std.time.ns_per_ms);
+        s.* = testStream(6996);
+    }
+    defer for (streams) |s| s.close();
+    for (streams) |s| try expectServerCloses(s);
+
+    // Y el servidor sigue atendiendo.
+    const stream = testStream(6996);
+    defer stream.close();
+    var writer = stream.writer(&.{});
+    try writer.interface.writeAll("POST /echo HTTP/1.1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+    var res = testReadParsed(stream);
+    defer res.deinit();
+    try t.expectEqual(200, res.status);
+    try t.expectString("ok", res.body);
+}
+
+test "httpz: request timeout resets pooled parser state" {
+    if (comptime blockingMode()) return error.SkipZigTest;
+    // Un solo worker y una sola conexión en la reserva: el cliente nuevo reutiliza la del que venció.
+    var server = try Server(void).init(t.allocator, .{
+        .address = .localhost(6997),
+        .workers = .{ .count = 1, .min_conn = 1, .max_conn = 1 },
+        .thread_pool = .{ .count = 1 },
+        .timeout = .{ .request = 1, .keepalive = 1 },
+    }, {});
+    var router = try server.router(.{});
+    router.post("/echo", TimeoutSweepHandler.echo, .{});
+    const thrd = try server.listenInNewThread();
+    defer {
+        server.stop();
+        thrd.join();
+        server.deinit();
+    }
+
+    for ([_][]const u8{
+        "GET /old HTTP/1.1\r\nHost: old\r\n",
+        "POST /echo HTTP/1.1\r\nContent-Length: 8\r\n\r\nab",
+    }) |partial| {
+        {
+            const stream = testStream(6997);
+            defer stream.close();
+            var writer = stream.writer(&.{});
+            try writer.interface.writeAll(partial);
+            try expectServerCloses(stream);
+        }
+        const stream = testStream(6997);
+        defer stream.close();
+        const timeout = std.mem.toBytes(posix.timeval{ .sec = 3, .usec = 0 });
+        try posix.setsockopt(stream.handle, posix.SOL.SOCKET, posix.SO.RCVTIMEO, &timeout);
+        var writer = stream.writer(&.{});
+        try writer.interface.writeAll("POST /echo HTTP/1.1\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfresh");
+        var res = testReadParsed(stream);
+        defer res.deinit();
+        try t.expectEqual(200, res.status);
+        try t.expectString("fresh", res.body);
+    }
+}

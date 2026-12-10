@@ -923,6 +923,10 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
             while (conn) |c| {
                 const timeout = c.protocol.http.timeout;
                 if (timeout > now) {
+                    // The expired connections ahead of this one were moved into
+                    // `timed_out` and are about to be destroyed, so this node
+                    // must not keep pointing back into them (upstream c8174a9).
+                    c.prev = null;
                     list.head = c;
                     return .{ timed_out, count, timeout };
                 }
@@ -935,12 +939,22 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
             return .{ timed_out, count, null };
         }
 
+        // `list` holds connections that collectTimedOut already detached from
+        // request_list/keepalive_list, so they must not be removed from those
+        // again: disown() would, and List.remove rewrites head and tail from a
+        // node that is no longer a member (upstream c8174a9). A partial request
+        // can time out before processHTTPData resets it, so its parser and arena
+        // are cleared before another client reuses it (upstream 379fd21).
         fn closeList(self: *Self, list: List(Conn(WSH))) void {
             var conn = list.head;
             while (conn) |c| {
                 conn = c.next;
+                const http_conn = c.protocol.http;
+                http_conn.requestDone(self.retain_allocated_bytes, false) catch unreachable;
                 c.close();
-                self.disown(c);
+                self.len -= 1;
+                self.http_conn_pool.release(http_conn);
+                self.conn_mem_pool.destroy(c);
             }
         }
 
