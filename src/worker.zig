@@ -1749,8 +1749,10 @@ pub const HTTPConn = struct {
     }
 
     pub fn writeAllIOVec(self: *HTTPConn, vec: [][]const u8) !void {
-        var buf: [4096]u8 = undefined;
-        var writer = self.stream.writer(&buf);
+        // Unbuffered on purpose. With a buffer, writeVec keeps a tail smaller than the buffer in memory
+        // and reports it as written; it then only leaves through flush(), where a full socket
+        // (WouldBlock) isn't retried: the connection was closed with the body cut short.
+        var writer = self.stream.writer(&.{});
         var i: usize = 0;
         while (true) {
             var n = writer.interface.writeVec(vec[i..]) catch |err| {
@@ -1769,7 +1771,7 @@ pub const HTTPConn = struct {
                 n -= vec[i].len;
                 i += 1;
                 if (i >= vec.len) {
-                    return writer.interface.flush();
+                    return;
                 }
             }
             vec[i] = vec[i][n..];
@@ -1981,4 +1983,59 @@ fn expectList(expected: []const i32, list: List(TestNode)) !void {
         prev = node.prev;
     }
     try t.expectEqual(0, i);
+}
+
+test "HTTPConn: writeAllIOVec survives a full socket at any point of the body" {
+    if (comptime httpz.blockingMode()) return error.SkipZigTest;
+
+    // The bug only shows when the socket fills up with less than a write buffer (4K) left to send, so
+    // sweep the body size across the socket's capacity instead of guessing where that is.
+    const Reader = struct {
+        fn run(socket: posix.socket_t, out: []u8, len: *usize) void {
+            // let the writer fill the socket first
+            std.Thread.sleep(2 * std.time.ns_per_ms);
+            while (len.* < out.len) {
+                const n = posix.read(socket, out[len.*..]) catch return;
+                if (n == 0) return;
+                len.* += n;
+            }
+        }
+    };
+
+    const header = "HTTP/1.1 200 \r\nContent-Length: ?\r\n\r\n";
+    const body = try t.allocator.alloc(u8, 400_000);
+    defer t.allocator.free(body);
+    for (body, 0..) |*b, i| b.* = @truncate(i *% 31 +% (i >> 8));
+    const received = try t.allocator.alloc(u8, header.len + body.len);
+    defer t.allocator.free(received);
+
+    var size: usize = 1_000;
+    while (size <= body.len) : (size += 1_500) {
+        var ctx = t.Context.init(.{});
+        defer ctx.deinit();
+
+        const socket = ctx.stream.handle;
+        const no_timeout = std.mem.toBytes(posix.timeval{ .sec = 0, .usec = 0 });
+        try posix.setsockopt(socket, posix.SOL.SOCKET, posix.SO.SNDTIMEO, &no_timeout);
+        const patience = std.mem.toBytes(posix.timeval{ .sec = 2, .usec = 0 });
+        try posix.setsockopt(ctx.client.handle, posix.SOL.SOCKET, posix.SO.RCVTIMEO, &patience);
+
+        const flags = @as(u32, @intCast(try posix.fcntl(socket, posix.F.GETFL, 0))) | @as(u32, @bitCast(posix.O{ .NONBLOCK = true }));
+        _ = try posix.fcntl(socket, posix.F.SETFL, flags);
+        ctx.conn.socket_flags = flags;
+
+        var len: usize = 0;
+        const total = header.len + size;
+        const thread = try std.Thread.spawn(.{}, Reader.run, .{ ctx.client.handle, received[0..total], &len });
+
+        var vec = [2][]const u8{ header, body[0..size] };
+        const result = ctx.conn.writeAllIOVec(&vec);
+        ctx.close();
+        thread.join();
+
+        try result;
+        try t.expectEqual(total, len);
+        try t.expectString(header, received[0..header.len]);
+        try t.expectEqual(true, std.mem.eql(u8, body[0..size], received[header.len..total]));
+    }
 }
