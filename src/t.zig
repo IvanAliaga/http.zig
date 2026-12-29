@@ -110,6 +110,7 @@ pub const Context = struct {
         conn.* = .{
             ._mut = .{},
             ._state = .request,
+            ._disarmed = false,
             .handover = .close,
             .stream = server,
             .address = std.net.Address.initIp4([_]u8{ 127, 0, 0, 200 }, 0),
