@@ -503,6 +503,11 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
         pub fn deinit(self: *Self) void {
             const allocator = self.allocator;
 
+            // Join in-flight handlers before freeing ANY connection state they
+            // may still be reading. run() only stops the event loop, so a handler
+            // can still be mid-callback here (upstream d3139e5, 417b989).
+            self.thread_pool.stop();
+
             self.websocket.deinit();
             allocator.destroy(self.websocket);
 
@@ -510,7 +515,7 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
 
             self.shutdownList(&self.request_list);
             self.shutdownConcurrentList(&self.active_list);
-            self.shutdownConcurrentList(&self.handover_list);
+            self.shutdownHandoverList(&self.handover_list);
             self.shutdownConcurrentList(&self.keepalive_list);
 
             self.buffer_pool.deinit();
@@ -567,18 +572,36 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                 now = timestamp(now);
                 var closed_conn = false;
 
+                // Defer signal handling (which disowns/frees handed-over
+                // connections) until the whole event batch is drained. epoll can
+                // return a .signal and a .recv for the same connection in one
+                // batch; processing the signal first would free the connection,
+                // and the later .recv would then dereference freed memory. By
+                // deferring, every .recv runs while its connection is still
+                // alive, sees the .handover state set before the signal, and
+                // skips it; the free happens safely afterward (upstream e50bf99).
+                var has_signal = false;
+
                 while (it.next()) |event| {
                     switch (event) {
                         .accept => self.accept(listener, now) catch |err| {
                             log.err("Failed to accept connection: {}", .{err});
                             std.Thread.sleep(std.time.ns_per_ms * 5);
                         },
-                        .signal => self.processSignal(&closed_conn),
+                        .signal => has_signal = true,
                         .recv => |conn| switch (conn.protocol) {
                             .http => |http_conn| {
-                                switch (http_conn.getState()) {
+                                switch (http_conn.getSettledState()) {
                                     .request, .keepalive => {},
-                                    .active, .handover => {
+                                    .active => {
+                                        // Connection has activity while we're processing it.
+                                        // We can't process it now, but if we don't do something
+                                        // it'll keep being reported. Disarm it, and flag this
+                                        // for the active worker to deal with (upstream cfbad6f)
+                                        self.disarmActive(conn);
+                                        continue;
+                                    },
+                                    .handover => {
                                         // we need to finish whatever we're doing
                                         // before we can process more data (i.e. if
                                         // the connection is being upgrade to websocket,
@@ -600,6 +623,7 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
 
                                     // impossible to fail when false is passed
                                     http_conn.requestDone(self.retain_allocated_bytes, false) catch unreachable;
+                                    self.loop.remove(conn);
                                     conn.close();
                                     self.disown(conn);
                                     if (self.full) self.enableListener(listener);
@@ -628,6 +652,10 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                     }
                 }
 
+                // Now that every .recv in this batch has been handled, it is safe
+                // to disown/free the connections handed over since the last batch.
+                if (has_signal) self.processSignal(&closed_conn);
+
                 const batch_size = thread_pool.batch_size;
                 if (batch_size > 0) {
                     thread_pool.flush(batch_size);
@@ -637,6 +665,38 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                     self.enableListener(listener);
                 }
             }
+        }
+
+        // Called on the event loop thread. See the .active branch of run().
+        fn disarmActive(self: *Self, conn: *Conn(WSH)) void {
+            const http_conn = conn.protocol.http;
+            http_conn._mut.lock();
+            defer http_conn._mut.unlock();
+
+            // check the state again under lock
+            if (http_conn._state != .active or http_conn._disarmed) {
+                return;
+            }
+            self.loop.remove(conn);
+            http_conn._disarmed = true;
+        }
+
+        // Called from a pool thread, when the request is done and the
+        // connection should go back to waiting for the next one.
+        fn swapToKeepalive(self: *Self, conn: *Conn(WSH)) !void {
+            const http_conn = conn.protocol.http;
+            http_conn._mut.lock();
+            defer http_conn._mut.unlock();
+
+            if (http_conn._disarmed) {
+                try self.loop.rearm(conn);
+                http_conn._disarmed = false;
+            }
+
+            std.debug.assert(http_conn._state == .active);
+            self.active_list.remove(conn);
+            http_conn._state = .keepalive;
+            self.keepalive_list.insert(conn);
         }
 
         fn swapList(self: *Self, conn: *Conn(WSH), new_state: HTTPConn.State) void {
@@ -651,7 +711,7 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                 .handover => self.handover_list.remove(conn),
             }
 
-            http_conn.setState(new_state);
+            http_conn._state = new_state;
 
             switch (new_state) {
                 .active => self.active_list.insert(conn),
@@ -705,6 +765,7 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                 const http_conn = try self.http_conn_pool.acquire();
                 http_conn.request_count = 1;
                 http_conn._state = .request;
+                http_conn._disarmed = false;
                 http_conn.handover = .unknown;
                 http_conn._io_mode = .nonblocking;
                 http_conn.address = address;
@@ -720,8 +781,11 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                 };
                 self.request_list.insert(conn);
                 errdefer {
-                    conn.close();
-                    self.disown(conn);
+                    // The errdefers above already close the socket and destroy conn. Doing it here too would
+                    // close it twice and put the same conn twice in the pool.
+                    self.request_list.remove(conn);
+                    self.len -= 1;
+                    self.http_conn_pool.release(http_conn);
                 }
 
                 try self.loop.monitorRead(conn);
@@ -756,8 +820,14 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                 switch (http_conn.handover) {
                     .close, .unknown => {
                         closed_bool.* = true;
-                        // http handler already closed the socket
-                        self.disown(conn);
+                        // Remove from the event loop and close here, on the loop
+                        // thread, before release() recycles the Conn. The fd is
+                        // still open (processHTTPData no longer closes it on the
+                        // worker thread), so the DEL is valid and no later batch
+                        // can deliver a .recv for the freed Conn (upstream 0c6cd82).
+                        loop.remove(conn);
+                        conn.close();
+                        self.release(conn, http_conn); // not disown! self.handover was already cleared
                     },
                     .disown => {
                         // When res.disown() was called, we immediately removed
@@ -766,27 +836,33 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                         // before we get back here.
                         // https://github.com/karlseguin/http.zig/issues/129#issuecomment-3031411404
                         closed_bool.* = true;
-                        self.disown(conn);
+                        self.release(conn, http_conn); // not disown! self.handover was already cleared
                     },
                     .websocket => |ptr| {
                         if (comptime WSH == httpz.DummyWebsocketHandler) {
                             std.debug.print("Your httpz handler must have a `WebsocketHandler` declaration. This must be the same type passed to `httpz.upgradeWebsocket`. Closing the connection.\n", .{});
                             closed_bool.* = true;
+                            loop.remove(conn);
                             conn.close();
-                            self.disown(conn);
+                            self.release(conn, http_conn); // not disown! self.handover was already cleared
                             continue;
                         }
 
+                        const disarmed = http_conn._disarmed;
+                        http_conn._disarmed = false;
                         self.http_conn_pool.release(http_conn);
 
                         const hc: *ws.HandlerConn(WSH) = @ptrCast(@alignCast(ptr));
                         conn.protocol = .{ .websocket = hc };
 
-                        loop.switchToOneShot(conn) catch {
+                        (if (disarmed) loop.addOneShot(conn) else loop.switchToOneShot(conn)) catch {
                             metrics.internalError();
                             closed_bool.* = true;
+                            loop.remove(conn);
                             conn.close();
-                            self.disown(conn);
+                            self.websocket.cleanupConn(hc);
+                            self.len -= 1;
+                            self.conn_mem_pool.destroy(conn);
                             continue;
                         };
                     },
@@ -821,21 +897,25 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
             };
 
             switch (handover) {
-                .keepalive => {
+                .keepalive => keepalive: {
                     http_conn.timeout = now + self.timeout_keepalive;
-                    self.swapList(conn, .keepalive);
+                    self.swapToKeepalive(conn) catch |err| {
+                        log.err("Failed to re-add a keepalive connection: {}", .{err});
+                        metrics.internalError();
+                        // Still .active: closed by processSignal, on the event
+                        // loop thread.
+                        http_conn.handover = .close;
+                        break :keepalive;
+                    };
                     return;
                 },
                 .close, .unknown => {
-                    // We _have_ to close the connection here in order to avoid
-                    // a bad race condition. By closing it here, we [automatically]
-                    // remove the connection from epoll/kqueue, which ensures that
-                    // in a single loop through ready-event we won't process both
-                    // a signal and a recv message.
-                    // If we don't do this here, then you'd get a segfault if
-                    // the signal cleared the connetion, and then in recv we'd
-                    // try to call conn.getState() after the signal.
-                    posix.close(http_conn.stream.handle);
+                    // Closing the socket (which removes it from epoll/kqueue) is
+                    // deferred to processSignal on the event-loop thread. Closing
+                    // here, on a worker thread, raced epoll_wait: the fd could
+                    // stay armed past the point where the loop recycled the Conn,
+                    // so a later batch delivered a .recv carrying a pointer to
+                    // freed memory (upstream 0c6cd82).
                 },
                 .websocket, .disown => {},
             }
@@ -870,6 +950,10 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                 .keepalive => self.keepalive_list.remove(conn),
                 .active => unreachable,
             }
+            self.release(conn, http_conn);
+        }
+
+        fn release(self: *Self, conn: *Conn(WSH), http_conn: *HTTPConn) void {
             self.len -= 1;
             self.http_conn_pool.release(http_conn);
             self.conn_mem_pool.destroy(conn);
@@ -951,10 +1035,9 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                 conn = c.next;
                 const http_conn = c.protocol.http;
                 http_conn.requestDone(self.retain_allocated_bytes, false) catch unreachable;
+                self.loop.remove(c);
                 c.close();
-                self.len -= 1;
-                self.http_conn_pool.release(http_conn);
-                self.conn_mem_pool.destroy(c);
+                self.release(c, http_conn);
             }
         }
 
@@ -973,6 +1056,28 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
             list.mut.lock();
             defer list.mut.unlock();
             self.shutdownList(&list.inner);
+        }
+
+        // handover_list is the one list where we might not own the socket, so it
+        // can't use shutdownList's unconditional close (upstream d688d21).
+        fn shutdownHandoverList(self: *Self, list: *ConcurrentList(Conn(WSH))) void {
+            const allocator = self.allocator;
+            list.mut.lock();
+            defer list.mut.unlock();
+
+            var conn = list.inner.head;
+            while (conn) |c| {
+                conn = c.next;
+                const http_conn = c.protocol.http;
+                switch (http_conn.handover) {
+                    .disown, .websocket => {},
+                    .close, .unknown => posix.close(http_conn.stream.handle),
+                    // processHTTPData sends keepalive conns to keepalive_list,
+                    // they never reach handover_list.
+                    .keepalive => unreachable,
+                }
+                http_conn.deinit(allocator);
+            }
         }
 
         inline fn enableListener(self: *Self, listener: posix.fd_t) void {
@@ -1108,6 +1213,36 @@ fn KQueue(comptime WSH: type) type {
 
         fn monitorRead(self: *Self, conn: *Conn(WSH)) !void {
             try self.change(conn.getSocket(), @intFromPtr(conn), posix.system.EVFILT.READ, posix.system.EV.ADD | posix.system.EV.ENABLE, 0);
+        }
+
+        // monitorRead, for a connection that was removed (disarmActive). Called
+        // from a pool thread, so can't use change_buffer.
+        fn rearm(self: *Self, conn: *Conn(WSH)) !void {
+            _ = try posix.kevent(self.fd, &.{.{
+                .ident = @intCast(conn.getSocket()),
+                .filter = posix.system.EVFILT.READ,
+                .flags = posix.system.EV.ADD | posix.system.EV.ENABLE,
+                .fflags = 0,
+                .data = 0,
+                .udata = @intFromPtr(conn),
+            }}, &.{}, null);
+        }
+
+        // switchToOneShot, for a connection that was removed (disarmActive).
+        // There's nothing to delete first.
+        fn addOneShot(self: *Self, conn: *Conn(WSH)) !void {
+            try self.change(conn.getSocket(), @intFromPtr(conn), posix.system.EVFILT.READ, posix.system.EV.ADD | posix.system.EV.DISPATCH, 0);
+        }
+
+        fn remove(self: *Self, conn: *Conn(WSH)) void {
+            _ = posix.kevent(self.fd, &.{.{
+                .ident = @intCast(conn.getSocket()),
+                .filter = posix.system.EVFILT.READ,
+                .flags = posix.system.EV.DELETE,
+                .fflags = 0,
+                .data = 0,
+                .udata = 0,
+            }}, &.{}, null) catch {};
         }
 
         fn rearmRead(self: *Self, conn: *Conn(WSH)) !void {
@@ -1279,6 +1414,28 @@ fn EPoll(comptime WSH: type) type {
             return posix.epoll_ctl(self.fd, linux.EPOLL.CTL_ADD, conn.getSocket(), &event);
         }
 
+        // monitorRead, for a connection that was removed (disarmActive).
+        // Called from a pool thread: epoll_ctl is thread-safe.
+        fn rearm(self: *Self, conn: *Conn(WSH)) !void {
+            return self.monitorRead(conn);
+        }
+
+        // switchToOneShot, for a connection that was removed (disarmActive).
+        fn addOneShot(self: *Self, conn: *Conn(WSH)) !void {
+            var event = linux.epoll_event{
+                .data = .{ .ptr = @intFromPtr(conn) },
+                .events = linux.EPOLL.IN | linux.EPOLL.RDHUP | linux.EPOLL.ONESHOT,
+            };
+            return posix.epoll_ctl(self.fd, linux.EPOLL.CTL_ADD, conn.getSocket(), &event);
+        }
+
+        // Closing a socket takes it out of epoll only when no other copy of it is
+        // open. A child process forked from the server holds a copy of every open
+        // socket until it execs, so it has to be removed explicitly (upstream cee8a03).
+        fn remove(self: *Self, conn: *Conn(WSH)) void {
+            posix.epoll_ctl(self.fd, linux.EPOLL.CTL_DEL, conn.getSocket(), null) catch {};
+        }
+
         fn rearmRead(self: *Self, conn: *Conn(WSH)) !void {
             var event = linux.epoll_event{
                 .data = .{ .ptr = @intFromPtr(conn) },
@@ -1447,6 +1604,14 @@ const HTTPConnPool = struct {
     }
 
     fn release(self: *HTTPConnPool, conn: *HTTPConn) void {
+        // In nonblocking mode, a pool thread puts the connection into its new
+        // list while it holds _mut, and lets go of it afterwards. The event loop
+        // can find the connection in that list in between (because of another
+        // connection's signal, or in the timeout sweep). Wait for the thread, or
+        // it'd unlock the mutex of a connection that was already given to another
+        // client, or freed.
+        _ = conn.getSettledState();
+
         const conns = self.conns;
 
         self.lock();
@@ -1526,7 +1691,7 @@ pub fn Conn(comptime WSH: type) type {
 
         pub fn acquireProcessing(self: *Self) bool {
             // returns true if it was previously false
-            return @atomicRmw(bool, &self.processing, .Xchg, true, .monotonic) == false;
+            return @atomicRmw(bool, &self.processing, .Xchg, true, .acquire) == false;
         }
 
         pub fn releaseProcessing(self: *Self) void {
@@ -1580,10 +1745,14 @@ pub const HTTPConn = struct {
         nonblocking,
     };
 
-    // can be concurrently accessed, use getState
+    // can be concurrently accessed, use getSettledState
     _state: State,
 
     _mut: Thread.Mutex,
+
+    // The event loop took the connection out of kqueue/epoll because there was
+    // activity on it while its request was being served. See disarmActive.
+    _disarmed: bool,
 
     _io_mode: IOMode,
 
@@ -1649,6 +1818,7 @@ pub const HTTPConn = struct {
             .timeout = 0,
             ._mut = .{},
             ._state = .request,
+            ._disarmed = false,
             .handover = .unknown,
             .stream = undefined,
             .address = undefined,
@@ -1664,12 +1834,16 @@ pub const HTTPConn = struct {
         };
     }
 
-    pub fn getState(self: *const HTTPConn) State {
-        return @atomicLoad(State, &self._state, .acquire);
-    }
-
-    pub fn setState(self: *HTTPConn, state: State) void {
-        return @atomicStore(State, &self._state, state, .release);
+    // swapList holds `_mut` from the moment it takes the connection out of its
+    // old list until the connection is in the new list and its state is set. A
+    // state read without that lock can name a list the connection has not been
+    // put into yet, and the event loop would then take it out of a list it is
+    // not in. Waiting for the lock means the state read names the list it is in
+    // (upstream 8da7ca8).
+    pub fn getSettledState(self: *HTTPConn) State {
+        self._mut.lock();
+        defer self._mut.unlock();
+        return self._state;
     }
 
     pub fn deinit(self: *HTTPConn, allocator: Allocator) void {
@@ -1694,6 +1868,19 @@ pub const HTTPConn = struct {
         if (comptime httpz.blockingMode()) {
             return;
         }
+
+        // The event loop may have already removed it (disarmActive), in which
+        // case removing it again would fail. Held through the removal, so the
+        // event loop can't remove it between the check and our removal.
+        self._mut.lock();
+        defer self._mut.unlock();
+        if (self._disarmed) {
+            return;
+        }
+        // Once disowned, the new owner may close the socket, and the fd may be
+        // reused by a new connection. An event for this one that's already in
+        // the event loop's current batch must not make it remove that fd.
+        defer self._disarmed = true;
 
         const loop = self.loop;
         const socket = self.stream.handle;
@@ -1865,7 +2052,7 @@ fn writeError(socket: posix.socket_t, comptime status: u16, comptime msg: []cons
     const response = std.fmt.comptimePrint("HTTP/1.1 {d} \r\nConnection: Close\r\nContent-Length: {d}\r\n\r\n{s}", .{ status, msg.len, msg });
 
     var i: usize = 0;
-    while (i < msg.len) {
+    while (i < response.len) {
         i += try posix.write(socket, response[i..]);
     }
 }
@@ -1909,6 +2096,37 @@ test "HTTPConnPool" {
     p.release(s1);
     p.release(s3);
     p.release(s4);
+}
+
+test "HTTPConnPool: release waits for the thread that is letting go of the connection" {
+    var bp = try BufferPool.init(t.allocator, 2, 64);
+    defer bp.deinit();
+
+    var p = try HTTPConnPool.init(t.allocator, &bp, undefined, 0, &.{
+        .workers = .{ .min_conn = 1 },
+        .request = .{ .buffer_size = 64 },
+    });
+    defer p.deinit();
+
+    const Releaser = struct {
+        fn run(pool: *HTTPConnPool, conn: *HTTPConn, done: *std.atomic.Value(bool)) void {
+            pool.release(conn);
+            done.store(true, .release);
+        }
+    };
+
+    const conn = try p.acquire();
+    conn._mut.lock();
+
+    var done: std.atomic.Value(bool) = .init(false);
+    const thrd = try Thread.spawn(.{}, Releaser.run, .{ &p, conn, &done });
+    std.Thread.sleep(50 * std.time.ns_per_ms);
+    const early = done.load(.acquire);
+    conn._mut.unlock();
+    thrd.join();
+
+    try t.expectEqual(false, early);
+    try t.expectEqual(1, p.available);
 }
 
 test "List: insert & remove" {
@@ -2038,4 +2256,33 @@ test "HTTPConn: writeAllIOVec survives a full socket at any point of the body" {
         try t.expectString(header, received[0..header.len]);
         try t.expectEqual(true, std.mem.eql(u8, body[0..size], received[header.len..total]));
     }
+}
+
+test "HTTPConn: getSettledState waits for a connection that is between two lists" {
+    const conn = try t.allocator.create(HTTPConn);
+    defer t.allocator.destroy(conn);
+    conn._mut = .{};
+    conn._state = .active;
+
+    const Reader = struct {
+        fn run(c: *HTTPConn, state: *HTTPConn.State, done: *std.atomic.Value(bool)) void {
+            state.* = c.getSettledState();
+            done.store(true, .release);
+        }
+    };
+
+    // swapList: out of the old list, the new state already set, not yet in the new list.
+    conn._mut.lock();
+    conn._state = .keepalive;
+
+    var state: HTTPConn.State = undefined;
+    var done: std.atomic.Value(bool) = .init(false);
+    const thrd = try Thread.spawn(.{}, Reader.run, .{ conn, &state, &done });
+    std.Thread.sleep(50 * std.time.ns_per_ms);
+    const early = done.load(.acquire);
+    conn._mut.unlock();
+    thrd.join();
+
+    try t.expectEqual(false, early);
+    try t.expectEqual(.keepalive, state);
 }

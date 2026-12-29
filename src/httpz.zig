@@ -2524,3 +2524,339 @@ test "httpz: request timeout resets pooled parser state" {
         try t.expectString("fresh", res.body);
     }
 }
+
+// Regresiones del ciclo de vida de una conexión, traídas de la rama principal (upstream e50bf99, 0c6cd82, d3139e5, 417b989,
+// d688d21, cee8a03, 8da7ca8 y cfbad6f).
+
+// Closing a socket removes it from epoll only when no other copy of it is open. A process forked from the server (a handler that
+// starts a child) holds a copy of every open socket until it execs. The server must therefore take a connection out of epoll itself
+// before it closes it: otherwise the registration outlives the connection, and its event points at the freed Conn.
+// `dup` stands in for the forked copy.
+const HeldSocketHandler = struct {
+    var held: std.atomic.Value(posix.fd_t) = .init(-1);
+
+    pub fn handle(_: HeldSocketHandler, _: *Request, res: *Response) void {
+        held.store(posix.dup(res.conn.stream.handle) catch unreachable, .release);
+        res.status = 200;
+    }
+};
+
+test "httpz: a connection closed on a parse error leaves epoll while another copy of its socket is open" {
+    if (comptime blockingMode()) return error.SkipZigTest;
+    const H = HeldSocketHandler;
+    H.held.store(-1, .release);
+
+    var server = try Server(H).init(t.allocator, .{ .address = .localhost(6981) }, H{});
+    const thrd = try server.listenInNewThread();
+
+    {
+        const stream = testStream(6981);
+        var writer = stream.writer(&.{});
+        try writer.interface.writeAll("GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+
+        var buf: [200]u8 = undefined;
+        _ = testReadAll(stream, &buf);
+        try t.expectEqual(true, H.held.load(.acquire) >= 0);
+
+        // The second request on the same connection does not parse: the server answers 400 and closes its side.
+        try writer.interface.writeAll("TEA HTTP/1.1\r\n\r\n");
+        try t.expectString("HTTP/1.1 400 \r\nConnection: Close\r\nContent-Length: 15\r\n\r\nInvalid Request", testReadAll(stream, &buf));
+
+        // The client hangs up. If the registration is still in epoll, the event for it names a connection that no longer exists.
+        stream.close();
+    }
+
+    std.Thread.sleep(200 * std.time.ns_per_ms);
+    posix.close(H.held.load(.acquire));
+    server.stop();
+    thrd.join();
+    server.deinit();
+}
+
+// The same, for the sweep that closes connections whose keepalive timeout has passed.
+test "httpz: a connection closed by the keepalive timeout leaves epoll while another copy of its socket is open" {
+    if (comptime blockingMode()) return error.SkipZigTest;
+    const H = HeldSocketHandler;
+    H.held.store(-1, .release);
+
+    var server = try Server(H).init(t.allocator, .{ .address = .localhost(6982), .timeout = .{ .keepalive = 1 } }, H{});
+    const thrd = try server.listenInNewThread();
+
+    {
+        const stream = testStream(6982);
+        var writer = stream.writer(&.{});
+        try writer.interface.writeAll("GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+
+        var buf: [200]u8 = undefined;
+        _ = testReadAll(stream, &buf);
+        try t.expectEqual(true, H.held.load(.acquire) >= 0);
+
+        // The connection idles past its keepalive timeout and the server closes its side, then the client hangs up.
+        std.Thread.sleep(3500 * std.time.ns_per_ms);
+        stream.close();
+    }
+
+    std.Thread.sleep(200 * std.time.ns_per_ms);
+    posix.close(H.held.load(.acquire));
+    server.stop();
+    thrd.join();
+    server.deinit();
+}
+
+// A handler that's still in-flight when the server is stopped completes during
+// deinit (thread_pool.stop() joins it), which puts its conn in handover_list
+// with the event loop already gone - so processSignal never applies the
+// handover. Shutting that list down has to respect the handover, or we close a
+// socket the application already owns (and here, already closed): .BADF, which
+// posix.close treats as unreachable.
+const ShutdownDisownHandler = struct {
+    var in_handler: std.atomic.Value(bool) = .init(false);
+    var may_finish: std.atomic.Value(bool) = .init(false);
+
+    pub fn handle(_: ShutdownDisownHandler, _: *Request, res: *Response) void {
+        in_handler.store(true, .release);
+        while (may_finish.load(.acquire) == false) {
+            std.Thread.sleep(5 * std.time.ns_per_ms);
+        }
+
+        const socket = res.conn.stream.handle;
+        res.disown() catch unreachable;
+
+        // We're the owner now, so we're the one that closes it. httpz must not
+        // close it again during shutdown.
+        posix.close(socket);
+    }
+};
+
+test "httpz: disowned connection still in handover at shutdown" {
+    if (comptime blockingMode()) return error.SkipZigTest;
+    const H = ShutdownDisownHandler;
+    H.in_handler.store(false, .release);
+    H.may_finish.store(false, .release);
+
+    var server = try Server(H).init(t.allocator, .{ .address = .localhost(6983) }, H{});
+    const thrd = try server.listenInNewThread();
+
+    {
+        const stream = testStream(6983);
+        defer stream.close();
+        var writer = stream.writer(&.{});
+        try writer.interface.writeAll("GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+
+        while (H.in_handler.load(.acquire) == false) {
+            std.Thread.sleep(5 * std.time.ns_per_ms);
+        }
+
+        // The handler is parked inside the request. Stop the server out from
+        // under it, then let it finish and disown.
+        server.stop();
+        H.may_finish.store(true, .release);
+    }
+
+    thrd.join();
+    server.deinit();
+}
+
+const ParkedHandler = struct {
+    var parked: std.atomic.Value(bool) = .init(false);
+    var may_finish: std.atomic.Value(bool) = .init(false);
+    var done: std.atomic.Value(bool) = .init(false);
+
+    fn reset() void {
+        parked.store(false, .release);
+        may_finish.store(false, .release);
+        done.store(false, .release);
+    }
+
+    fn release() void {
+        may_finish.store(true, .release);
+    }
+
+    fn waitFor(flag: *std.atomic.Value(bool)) !void {
+        var i: usize = 0;
+        while (flag.load(.acquire) == false) : (i += 1) {
+            if (i == 400) return error.Timeout;
+            std.Thread.sleep(5 * std.time.ns_per_ms);
+        }
+    }
+
+    pub fn handle(_: ParkedHandler, req: *Request, res: *Response) void {
+        if (std.mem.eql(u8, req.url.path, "/fast")) {
+            res.body = "fast";
+            return;
+        }
+        parked.store(true, .release);
+        while (may_finish.load(.acquire) == false) {
+            std.Thread.sleep(5 * std.time.ns_per_ms);
+        }
+        res.body = "parked";
+        done.store(true, .release);
+    }
+};
+
+// Process-wide CPU time over a window in which the only thing the server has to
+// do is wait. The other test servers are idle, as is this thread (sleeping).
+fn expectIdleCpu() !void {
+    const window_ms = 500;
+    const start = cpuMicros();
+    std.Thread.sleep(window_ms * std.time.ns_per_ms);
+    const used_ms = @divTrunc(cpuMicros() - start, 1000);
+    if (used_ms > window_ms / 4) return error.EventLoopSpinning;
+}
+
+fn cpuMicros() i64 {
+    const ru = posix.getrusage(posix.rusage.SELF);
+    return (ru.utime.sec + ru.stime.sec) * 1_000_000 + ru.utime.usec + ru.stime.usec;
+}
+
+// https://github.com/karlseguin/http.zig/issues/233
+test "httpz: event loop does not spin while a handler runs" {
+    if (comptime blockingMode()) return error.SkipZigTest;
+
+    const H = ParkedHandler;
+    H.reset();
+    var server = try Server(H).init(t.allocator, .{ .address = .localhost(6984) }, H{});
+    const thrd = try server.listenInNewThread();
+    defer {
+        H.release();
+        server.stop();
+        thrd.join();
+        server.deinit();
+    }
+
+    // The client gives up (closes) while the handler is still running, as a
+    // reverse proxy does when an upstream request times out.
+    {
+        const stream = testStream(6984);
+        var writer = stream.writer(&.{});
+        try writer.interface.writeAll("GET /park HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        try H.waitFor(&H.parked);
+
+        stream.close();
+        try expectIdleCpu();
+
+        H.release();
+        try H.waitFor(&H.done);
+    }
+
+    // The client sends a second (pipelined) request while the first one is
+    // still being handled.
+    {
+        H.reset();
+        const stream = testStream(6984);
+        defer stream.close();
+        var writer = stream.writer(&.{});
+        try writer.interface.writeAll("GET /park HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        try H.waitFor(&H.parked);
+
+        try writer.interface.writeAll("GET /fast HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        try expectIdleCpu();
+
+        H.release();
+        try H.waitFor(&H.done);
+
+        // Both responses must arrive: the second request was waiting in the socket when the connection was disarmed.
+        const timeout = std.mem.toBytes(posix.timeval{ .sec = 2, .usec = 0 });
+        try posix.setsockopt(stream.handle, posix.SOL.SOCKET, posix.SO.RCVTIMEO, &timeout);
+        var buf: [1024]u8 = undefined;
+        var pos: usize = 0;
+        while (pos < buf.len and !std.mem.endsWith(u8, buf[0..pos], "fast")) {
+            const n = posix.read(stream.handle, buf[pos..]) catch |err| switch (err) {
+                error.WouldBlock => return error.ConnectionHung,
+                else => return err,
+            };
+            if (n == 0) return error.ConnectionClosed;
+            pos += n;
+        }
+        try t.expectEqual(true, std.mem.startsWith(u8, buf[0..pos], "HTTP/1.1 200 \r\n"));
+        try t.expectEqual(true, std.mem.indexOf(u8, buf[0..pos], "parked") != null);
+    }
+}
+
+// Clients that hang up right after the response, or while their request is still being served, race the thread that is putting the
+// connection back into its list. The server has to survive it, and keep answering the others with their own answer.
+const HangUpHandler = struct {
+    var stop: std.atomic.Value(bool) = .init(false);
+    var wrong: std.atomic.Value(usize) = .init(0);
+
+    pub fn handle(_: HangUpHandler, req: *Request, res: *Response) void {
+        if (std.mem.startsWith(u8, req.url.path, "/slow")) std.Thread.sleep(500 * std.time.ns_per_us);
+        res.body = std.fmt.allocPrint(res.arena, "echo:{s}:end", .{req.url.path}) catch unreachable;
+    }
+
+    fn client(id: usize) void {
+        var prng = std.Random.DefaultPrng.init(id);
+        const random = prng.random();
+        var n: usize = id * 1_000_000;
+        while (stop.load(.monotonic) == false) {
+            const address = std.net.Address.parseIp("127.0.0.1", 6985) catch unreachable;
+            const stream = std.net.tcpConnectToAddress(address) catch {
+                std.Thread.sleep(std.time.ns_per_ms);
+                continue;
+            };
+            defer stream.close();
+            // Don't leave thousands of sockets in TIME_WAIT.
+            const Linger = extern struct { onoff: c_int, linger: c_int };
+            posix.setsockopt(stream.handle, posix.SOL.SOCKET, posix.SO.LINGER, std.mem.asBytes(&Linger{ .onoff = 1, .linger = 0 })) catch {};
+            posix.setsockopt(stream.handle, posix.SOL.SOCKET, posix.SO.RCVTIMEO, &std.mem.toBytes(posix.timeval{ .sec = 5, .usec = 0 })) catch {};
+
+            n += 1;
+            const slow = random.boolean();
+            var req_buf: [128]u8 = undefined;
+            const req = std.fmt.bufPrint(&req_buf, "GET /{s}/{d} HTTP/1.1\r\n{s}\r\n", .{ if (slow) "slow" else "now", n, if (random.boolean()) "Connection: close\r\n" else "" }) catch unreachable;
+            stream.writeAll(req) catch continue;
+            if (slow) {
+                if (random.boolean()) std.Thread.sleep(@as(u64, random.int(u8)) * 4 * std.time.ns_per_us);
+                continue;
+            }
+            var buf: [512]u8 = undefined;
+            var pos: usize = 0;
+            while (std.mem.indexOf(u8, buf[0..pos], ":end") == null) {
+                const read = stream.read(buf[pos..]) catch 0;
+                if (read == 0) break;
+                pos += read;
+            }
+            var exp_buf: [64]u8 = undefined;
+            const expected = std.fmt.bufPrint(&exp_buf, "echo:/now/{d}:end", .{n}) catch unreachable;
+            if (std.mem.indexOf(u8, buf[0..pos], expected) == null) _ = wrong.fetchAdd(1, .monotonic);
+        }
+    }
+};
+
+test "httpz: clients that hang up at any moment don't take the server down" {
+    if (comptime blockingMode()) return error.SkipZigTest;
+    const H = HangUpHandler;
+    H.stop.store(false, .release);
+    H.wrong.store(0, .release);
+
+    // More clients than the 64 connections that the pool keeps, so that connections are also freed and not only reused.
+    var server = try Server(H).init(t.allocator, .{
+        .address = .localhost(6985),
+        .workers = .{ .count = 1, .min_conn = 8 },
+        .timeout = .{ .request = 1, .keepalive = 1 },
+    }, H{});
+    const thrd = try server.listenInNewThread();
+
+    var clients: [48]std.Thread = undefined;
+    for (&clients, 0..) |*c, i| c.* = try std.Thread.spawn(.{}, H.client, .{i + 1});
+    std.Thread.sleep(3 * std.time.ns_per_s);
+    H.stop.store(true, .release);
+    for (clients) |c| c.join();
+
+    // Past the timeouts, so that the sweep has gone through what's left in the lists.
+    std.Thread.sleep(2500 * std.time.ns_per_ms);
+    {
+        const stream = testStream(6985);
+        defer stream.close();
+        var writer = stream.writer(&.{});
+        try writer.interface.writeAll("GET /now/1 HTTP/1.1\r\nConnection: close\r\n\r\n");
+        var res = testReadParsed(stream);
+        defer res.deinit();
+        try t.expectString("echo:/now/1:end", res.body);
+    }
+    try t.expectEqual(0, H.wrong.load(.acquire));
+
+    server.stop();
+    thrd.join();
+    server.deinit();
+}
