@@ -817,12 +817,6 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
             while (c) |conn| {
                 c = conn.next;
                 const http_conn = conn.protocol.http;
-
-                // The pool thread inserts the connection into handover_list while it holds _mut, and lets go of it
-                // afterwards. Another connection's signal can bring us here in between: wait for it, or it would
-                // unlock a mutex of a connection that we've already released, and that may have been freed.
-                _ = http_conn.getSettledState();
-
                 switch (http_conn.handover) {
                     .close, .unknown => {
                         closed_bool.* = true;
@@ -1610,6 +1604,14 @@ const HTTPConnPool = struct {
     }
 
     fn release(self: *HTTPConnPool, conn: *HTTPConn) void {
+        // In nonblocking mode, a pool thread puts the connection into its new
+        // list while it holds _mut, and lets go of it afterwards. The event loop
+        // can find the connection in that list in between (because of another
+        // connection's signal, or in the timeout sweep). Wait for the thread, or
+        // it'd unlock the mutex of a connection that was already given to another
+        // client, or freed.
+        _ = conn.getSettledState();
+
         const conns = self.conns;
 
         self.lock();
@@ -2094,6 +2096,37 @@ test "HTTPConnPool" {
     p.release(s1);
     p.release(s3);
     p.release(s4);
+}
+
+test "HTTPConnPool: release waits for the thread that is letting go of the connection" {
+    var bp = try BufferPool.init(t.allocator, 2, 64);
+    defer bp.deinit();
+
+    var p = try HTTPConnPool.init(t.allocator, &bp, undefined, 0, &.{
+        .workers = .{ .min_conn = 1 },
+        .request = .{ .buffer_size = 64 },
+    });
+    defer p.deinit();
+
+    const Releaser = struct {
+        fn run(pool: *HTTPConnPool, conn: *HTTPConn, done: *std.atomic.Value(bool)) void {
+            pool.release(conn);
+            done.store(true, .release);
+        }
+    };
+
+    const conn = try p.acquire();
+    conn._mut.lock();
+
+    var done: std.atomic.Value(bool) = .init(false);
+    const thrd = try Thread.spawn(.{}, Releaser.run, .{ &p, conn, &done });
+    std.Thread.sleep(50 * std.time.ns_per_ms);
+    const early = done.load(.acquire);
+    conn._mut.unlock();
+    thrd.join();
+
+    try t.expectEqual(false, early);
+    try t.expectEqual(1, p.available);
 }
 
 test "List: insert & remove" {
